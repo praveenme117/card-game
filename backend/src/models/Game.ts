@@ -14,7 +14,7 @@ const gameSchema = new mongoose.Schema(
         },
       },
     ],
-    occurrences: String,
+    occurrences: Object,
   },
   {
     timestamps: true,

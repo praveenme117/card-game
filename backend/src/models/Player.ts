@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 
 const playerSchema = new mongoose.Schema({
-  socketId: String,
+  username: { type: String, unique: true },
   gamesPlayed: {
     type: Number,
     default: 0,

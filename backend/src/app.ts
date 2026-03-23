@@ -5,9 +5,28 @@ import express from 'express';
 import http from 'http';
 import mongoose from 'mongoose';
 import { Server } from 'socket.io';
-import { addPlayer, createGame, clearRoom, getPlayers, removePlayer, clearAllRooms } from './services/game.service';
+import {
+  addPlayer,
+  createGame,
+  clearRoom,
+  getPlayers,
+  removePlayer,
+  clearAllRooms,
+  getMoves,
+  scheduleTurnTimer,
+} from './services/game.service';
+import { saveGameResults } from './services/persistence.service';
 import { gameQueue } from './queue/game.queue';
 import { gameWorker } from './queue/game.worker';
+import { turnTimerWorker } from './queue/turn-timer.worker';
+import { redis } from './config/redis';
+
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('Unhandled Rejection at:', promise, 'reason:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
 
 const app = express();
 const server = http.createServer(app);
@@ -29,20 +48,22 @@ io.on('connection', (socket) => {
   console.log('User connected:', socket.id);
 
   // Join game
-  socket.on('join-game', async (roomId: string) => {
+  socket.on('join-game', async ({ roomId, username }: { roomId: string; username: string }) => {
     console.log(`Socket ${socket.id} joining room ${roomId}`);
-    
+
     // 1. Reconcile Redis state with actual connected sockets
     let players = await getPlayers(roomId);
     if (players.length > 0) {
       const activeSockets = await io.in(roomId).fetchSockets();
       const activeIds = new Set(activeSockets.map((s) => s.id));
-      
-      const reconciled = players.filter((id: string) => activeIds.has(id));
+
+      const reconciled = players.filter((p: any) => activeIds.has(p.id));
       if (reconciled.length !== players.length) {
-        console.log(`Reconciling room ${roomId}. Removed ${players.length - reconciled.length} stale sessions.`);
-        for (const staleId of players.filter((id: string) => !activeIds.has(id))) {
-          await removePlayer(roomId, staleId);
+        console.log(
+          `Reconciling room ${roomId}. Removed ${players.length - reconciled.length} stale sessions.`,
+        );
+        for (const stale of players.filter((p: any) => !activeIds.has(p.id))) {
+          await removePlayer(roomId, stale.id);
         }
         players = reconciled;
       }
@@ -56,7 +77,7 @@ io.on('connection', (socket) => {
       await createGame(roomId);
     }
 
-    players = await addPlayer(roomId, socket.id);
+    players = await addPlayer(roomId, { id: socket.id, name: username });
 
     if (!players) {
       socket.emit('room-full');
@@ -66,8 +87,8 @@ io.on('connection', (socket) => {
     io.to(roomId).emit('players', players);
 
     if (players.length === 2) {
-      console.log(`Room ${roomId} filled. Starting game.`);
       io.to(roomId).emit('game-start');
+      await scheduleTurnTimer(roomId, players[0].id);
     }
   });
 
@@ -87,6 +108,15 @@ io.on('connection', (socket) => {
 
     if (!roomId) return;
 
+    // Save partial game if moves were made
+    const players = await getPlayers(roomId);
+    const moves = await getMoves(roomId);
+
+    if (moves.length > 0) {
+      console.log(`Saving partial game for room ${roomId} (Abandoned)`);
+      await saveGameResults(roomId, players, null, moves);
+    }
+
     const remaining = await removePlayer(roomId, socket.id);
 
     if (remaining.length === 0) {
@@ -103,7 +133,11 @@ io.on('connection', (socket) => {
   });
 });
 
-// Worker
+// Workers
+gameWorker.on('error', (err) => console.error('Game Worker Error:', err));
+turnTimerWorker.on('error', (err) => console.error('Timer Worker Error:', err));
+turnTimerWorker.on('failed', (job, err) => console.error(`Timer Job ${job?.id} failed:`, err));
+
 gameWorker.on('completed', (job, result) => {
   const { roomId, socketId } = job.data;
 
@@ -128,6 +162,13 @@ gameWorker.on('completed', (job, result) => {
   });
 
   io.to(roomId).emit('turn-changed', result.nextTurn);
+
+  // START TIMER FOR NEXT PLAYER
+  getPlayers(roomId).then((players) => {
+    if (players[result.nextTurn]) {
+      scheduleTurnTimer(roomId, players[result.nextTurn].id);
+    }
+  });
 });
 
 // MongoDB connection
@@ -137,10 +178,9 @@ export const connectDB = async () => {
 };
 
 // Start server
-const PORT = 5000;
 
-server.listen(PORT, async () => {
-  console.log(`Server running on port ${PORT}`);
+server.listen(process.env.PORT, async () => {
+  console.log(`Server running on port ${process.env.PORT}`);
   await clearAllRooms();
   await connectDB();
 });
